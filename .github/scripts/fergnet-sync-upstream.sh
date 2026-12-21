@@ -15,7 +15,9 @@ if ! git merge --no-commit --no-ff "$SYNC_COMMIT" --allow-unrelated-histories; t
 fi
 if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
   # Restore the complete local CI tree, Dockerfile, and README, even when upstream added or deleted files.
-  git restore --source="$base" --staged --worktree -- .github Dockerfile README.md
+  # Explicitly remove unmerged index entries before restoring the trusted tree.
+  git rm -r -f --ignore-unmatch -- .github Dockerfile README.md
+  git checkout "$base" -- .github Dockerfile README.md
   if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
     echo "Upstream merge conflicts require manual review; aborting without pushing." >&2
     git merge --abort
