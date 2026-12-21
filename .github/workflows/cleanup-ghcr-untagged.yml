@@ -32,7 +32,7 @@ jobs:
           fi
 
       - name: Prune untagged GHCR versions (multi-arch safe)
-        uses: dataaxiom/ghcr-cleanup-action@v1
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1
         with:
           token: ${{ steps.token.outputs.token }}
           owner: ${{ github.repository_owner }}

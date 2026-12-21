@@ -5,6 +5,10 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: comfyui-docker-publication
+  cancel-in-progress: false
+
 permissions:
   contents: write
   packages: write
@@ -16,14 +20,17 @@ env:
 jobs:
   check-upstream:
     name: Check Upstream Release
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     outputs:
       new_version: ${{ steps.check_version.outputs.new_version }}
+      upstream_sha: ${{ steps.check_version.outputs.upstream_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Install prerequisites (jq, curl, git)
         run: |
@@ -47,7 +54,8 @@ jobs:
           # 2) Parse upstream comfyui_version.py from the current upstream default branch
           git remote add upstream https://github.com/comfyanonymous/ComfyUI.git 2>/dev/null || git remote set-url upstream https://github.com/comfyanonymous/ComfyUI.git
           git fetch upstream --depth=1
-          FILE_VER=$(git show upstream/master:comfyui_version.py | sed -n 's/^__version__ = "\(.*\)"/\1/p' | tr -d '\r')
+          UPSTREAM_SHA=$(git rev-parse upstream/master)
+          FILE_VER=$(git show "$UPSTREAM_SHA":comfyui_version.py | sed -n 's/^__version__ = "\(.*\)"/\1/p' | tr -d '\r')
 
           # Normalize release tag to bare version (strip leading 'v')
           LATEST_VER="${LATEST_TAG#v}"
@@ -67,6 +75,7 @@ jobs:
           fi
 
           echo "new_version=${CANDIDATE}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Cleanup workspace (always, scoped)
         if: ${{ always() }}
@@ -83,7 +92,7 @@ jobs:
       built:  ${{ steps.mark.outputs.built }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -94,32 +103,18 @@ jobs:
           git config --global user.name "GitHub Actions"
           git config --global user.email "actions@github.com"
 
-      - name: Sync with Upstream (idempotent; push with CR_PAT)
+      - name: Sync verified upstream revision, preserving local workflows
         env:
           PUSH_TOKEN: ${{ secrets.CR_PAT }}
+          SYNC_COMMIT: ${{ needs.check-upstream.outputs.upstream_sha }}
         run: |
-          set -euo pipefail
-          URL=https://github.com/comfyanonymous/ComfyUI.git
-          if git remote get-url upstream >/dev/null 2>&1; then
-            git remote set-url upstream "$URL"
-          else
-            git remote add upstream "$URL"
-          fi
-          git fetch upstream
-          git checkout master
-          git merge --no-commit --no-ff upstream/master --allow-unrelated-histories || true
-          git checkout --ours README.md || true
-          git add README.md || true
-          git commit -m "Merge upstream/master, keep local README.md" || true
-          # Use PAT with 'repo' and 'workflow' scopes for pushing workflow file updates
-          git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push origin master
+          bash .github/scripts/fergnet-sync-upstream.sh
 
       - name: Show disk usage (pre)
         run: df -h | sed 's/\s\+/ /g'
 
       - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871 # main
         with:
           tool-cache: false
           android: true
@@ -138,7 +133,7 @@ jobs:
         run: df -h | sed 's/\s\+/ /g'
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           cleanup: true
 
@@ -154,7 +149,7 @@ jobs:
 
       - name: Login to GHCR with GITHUB_TOKEN
         if: ${{ steps.crpat.outputs.present == 'false' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -162,7 +157,7 @@ jobs:
 
       - name: Login to GHCR with CR_PAT
         if: ${{ steps.crpat.outputs.present == 'true' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -170,7 +165,7 @@ jobs:
 
       - name: Build and Push (GH runner)
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./Dockerfile
@@ -196,13 +191,13 @@ jobs:
   build-self:
     name: Build on Self-Hosted (fallback)
     needs: [check-upstream, build-gh]
-    if: needs.check-upstream.outputs.new_version != 'none' && needs.build-gh.outputs.built != 'true'
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.check-upstream.result == 'success' && needs.check-upstream.outputs.new_version != 'none' && (needs.build-gh.result == 'failure' || (needs.build-gh.result == 'success' && needs.build-gh.outputs.built != 'true')) }}
     runs-on: [self-hosted, linux, x64, homelab]
     outputs:
       built:  ${{ steps.mark.outputs.built }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -213,28 +208,15 @@ jobs:
           git config --global user.name "GitHub Actions"
           git config --global user.email "actions@github.com"
 
-      - name: Sync with Upstream (idempotent; push with CR_PAT)
+      - name: Sync verified upstream revision, preserving local workflows
         env:
           PUSH_TOKEN: ${{ secrets.CR_PAT }}
+          SYNC_COMMIT: ${{ needs.check-upstream.outputs.upstream_sha }}
         run: |
-          set -euo pipefail
-          URL=https://github.com/comfyanonymous/ComfyUI.git
-          if git remote get-url upstream >/dev/null 2>&1; then
-            git remote set-url upstream "$URL"
-          else
-            git remote add upstream "$URL"
-          fi
-          git fetch upstream
-          git checkout master
-          git merge --no-commit --no-ff upstream/master --allow-unrelated-histories || true
-          git checkout --ours README.md || true
-          git add README.md || true
-          git commit -m "Merge upstream/master, keep local README.md" || true
-          git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push origin master
+          bash .github/scripts/fergnet-sync-upstream.sh
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           cleanup: true
 
@@ -250,7 +232,7 @@ jobs:
 
       - name: Login to GHCR with GITHUB_TOKEN
         if: ${{ steps.crpat.outputs.present == 'false' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -258,7 +240,7 @@ jobs:
 
       - name: Login to GHCR with CR_PAT
         if: ${{ steps.crpat.outputs.present == 'true' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -266,7 +248,7 @@ jobs:
 
       - name: Build and Push (self-hosted)
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./Dockerfile
@@ -311,7 +293,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ needs.check-upstream.outputs.new_version }}

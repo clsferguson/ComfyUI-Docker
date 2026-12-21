@@ -22,10 +22,11 @@ jobs:
     # Guard with always() so this job never gets skipped due to previous runs
     if: ${{ always() }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Ensure jq and curl
         run: |
@@ -38,14 +39,20 @@ jobs:
       - name: Resolve tag (input or latest upstream)
         id: resolve
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "${TAG}" ]; then
             TAG="$(curl -fsSL "https://api.github.com/repos/comfyanonymous/ComfyUI/releases/latest" | jq -r .tag_name)"
           fi
           if [ -z "${TAG}" ] || [ "${TAG}" = "null" ]; then
             echo "No tag found to publish." >&2
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v?[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "Invalid release tag." >&2
             exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -95,7 +102,7 @@ jobs:
       - name: Publish/Update GitHub Release
         # Run only if the image tag is present (true resume of skipped publish)
         if: ${{ steps.verify.outputs.found == 'true' }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ steps.resolve.outputs.tag }}
